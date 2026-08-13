@@ -31,6 +31,7 @@
 #include <cuda_runtime_api.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -504,6 +505,18 @@ void impl_type::deallocate(::cuda::stream_ref stream,
       // if it was partially made using the reserved space
       upstream_reclaimed_bytes = static_cast<std::size_t>(pre_deallocation_size - reservation_size);
     }
+  }
+  // Diagnosis-only poison-on-free (SIRIUS_POISON_FREES=1): fill the freed
+  // region with 0xEE, ordered on the same stream as the free, so any
+  // use-after-free reader observes deterministic garbage (non-ASCII bytes /
+  // non-monotonic offsets) instead of stale-but-intact data. Turns a
+  // timing-dependent corruption into a reproducible one.
+  static bool const poison_frees = [] {
+    char const* v = std::getenv("SIRIUS_POISON_FREES");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (poison_frees && ptr != nullptr && bytes > 0) {
+    (void)cudaMemsetAsync(ptr, 0xEE, bytes, static_cast<cudaStream_t>(stream.get()));
   }
 // Suppress false-positive null-dereference warnings from CCCL library code
 #pragma GCC diagnostic push
