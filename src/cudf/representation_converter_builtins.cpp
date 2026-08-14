@@ -110,6 +110,14 @@ std::unique_ptr<idata_representation> convert_gpu_to_host(
   stream.sync();
 
   auto& gpu_source = source.cast<gpu_table_representation>();
+  // STREAM-LINEAGE: the sync above orders only THIS stream; the source may
+  // have been written by a different (producer) stream that is still in
+  // flight. Order after the writer event before cudf::pack reads the table.
+  if (cudaEvent_t const writer_event = gpu_source.get_writer_event(); writer_event != nullptr) {
+    CUCASCADE_CUDA_TRY(cudaStreamWaitEvent(stream.get(), writer_event, 0));
+  } else {
+    CUCASCADE_CUDA_TRY(cudaDeviceSynchronize());
+  }
   auto packed_data = cudf::pack(gpu_source.get_table_view(), stream);
 
   auto mr = target_memory_space->get_memory_resource_as<memory::fixed_size_host_memory_resource>();
@@ -501,7 +509,21 @@ std::unique_ptr<idata_representation> convert_gpu_to_host_fast(
   ::cuda::stream_ref stream,
   memory::reservation* reservation)
 {
-  auto& gpu_source            = source.cast<gpu_table_representation>();
+  auto& gpu_source = source.cast<gpu_table_representation>();
+
+  // STREAM-LINEAGE: order the conversion stream after the representation's
+  // writer event before reading any source buffer. Batch handoff is
+  // event-ordered, not host-synced — the producer's stream may still be
+  // writing when a downgrade converts a parked batch; copying without this
+  // wait tears the host image (unwritten regions copy out recycled pool
+  // bytes). Same discipline as convert_gpu_to_gpu below; device-wide sync is
+  // the fallback for representations that never recorded a writer event.
+  if (cudaEvent_t const writer_event = gpu_source.get_writer_event(); writer_event != nullptr) {
+    CUCASCADE_CUDA_TRY(cudaStreamWaitEvent(stream.get(), writer_event, 0));
+  } else {
+    CUCASCADE_CUDA_TRY(cudaDeviceSynchronize());
+  }
+
   const cudf::table_view view = gpu_source.get_table_view();
 
   // --- Pass 1: plan the allocation layout ---
@@ -879,6 +901,12 @@ std::unique_ptr<idata_representation> convert_gpu_to_gpu(
 
   // Same-device case: clone via source's own clone() method.
   if (source.get_device_id() == target_memory_space->get_device_id()) {
+    // STREAM-LINEAGE: same discipline as the cross-device path below — the
+    // sync above orders only THIS stream, not the producer's. Order the clone
+    // stream after the writer event before the deep copy reads the table.
+    if (cudaEvent_t const writer_event = gpu_source.get_writer_event(); writer_event != nullptr) {
+      CUCASCADE_CUDA_TRY(cudaStreamWaitEvent(stream.get(), writer_event, 0));
+    }
     return source.clone(stream);
   }
 
