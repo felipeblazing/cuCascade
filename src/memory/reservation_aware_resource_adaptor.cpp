@@ -32,11 +32,13 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace cucascade {
 namespace memory {
@@ -517,6 +519,71 @@ void impl_type::deallocate(cuda::stream_ref stream,
   }();
   if (poison_frees && ptr != nullptr && bytes > 0) {
     (void)cudaMemsetAsync(ptr, 0xEE, bytes, static_cast<cudaStream_t>(stream.get()));
+  }
+  // Debug-mode quarantine-on-free (SIRIUS_QUARANTINE_FREES=N, N > 0): defer the
+  // upstream free until N subsequent deallocations have occurred AND the freeing
+  // stream's work (as of free time, captured by an event) has completed on the
+  // device. This removes the entire freed-while-in-use class from the picture:
+  // no straggler kernel or DMA — on ANY stream — can observe its memory rebound
+  // or unmapped, because the VA is not returned to the pool until it is provably
+  // quiescent and cold. Uses: (a) diagnostic — if strikes vanish under
+  // quarantine, the failure IS owner-death-vs-straggler; (b) safety valve until
+  // every owner-death site carries a proven ordering guarantee.
+  // SIRIUS_QUARANTINE_BYTES_MB (default 4096) bounds held memory so tight-
+  // headroom configurations still make progress. Entries drain on later
+  // deallocate() calls; process exit leaks the tail (OS reclaims — debug mode).
+  static std::size_t const quarantine_depth = [] {
+    char const* v = std::getenv("SIRIUS_QUARANTINE_FREES");
+    return v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10)) : 0;
+  }();
+  if (quarantine_depth > 0 && ptr != nullptr && bytes > 0) {
+    static std::size_t const quarantine_byte_cap = [] {
+      char const* v = std::getenv("SIRIUS_QUARANTINE_BYTES_MB");
+      std::size_t mb = v != nullptr ? std::strtoull(v, nullptr, 10) : 4096;
+      return mb << 20;
+    }();
+    struct quarantined_free {
+      cudaEvent_t quiesce_event;
+      void* ptr;
+      std::size_t bytes;
+      std::size_t reclaimed_bytes;
+      impl_type* owner;
+    };
+    static std::mutex q_mutex;
+    static std::deque<quarantined_free> q_entries;
+    static std::size_t q_held_bytes = 0;
+
+    cudaEvent_t ev{nullptr};
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
+      (void)cudaEventRecord(ev, static_cast<cudaStream_t>(stream.get()));
+    }
+    std::vector<quarantined_free> to_drain;
+    {
+      std::lock_guard<std::mutex> lock(q_mutex);
+      q_entries.push_back({ev, ptr, bytes, upstream_reclaimed_bytes, this});
+      q_held_bytes += bytes;
+      while (q_entries.size() > quarantine_depth || q_held_bytes > quarantine_byte_cap) {
+        to_drain.push_back(q_entries.front());
+        q_held_bytes -= q_entries.front().bytes;
+        q_entries.pop_front();
+      }
+    }
+    for (auto& e : to_drain) {
+      // Host-wait the captured event: everything enqueued on the freeing
+      // stream before the free has retired, so returning the VA on any stream
+      // is race-free by construction.
+      if (e.quiesce_event != nullptr) {
+        (void)cudaEventSynchronize(e.quiesce_event);
+        (void)cudaEventDestroy(e.quiesce_event);
+      }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnull-dereference"
+      e.owner->_upstream.deallocate(
+        cuda::stream_ref{}, e.ptr, e.bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+#pragma GCC diagnostic pop
+      e.owner->_total_allocated_bytes.sub(e.reclaimed_bytes);
+    }
+    return;
   }
 // Suppress false-positive null-dereference warnings from CCCL library code
 #pragma GCC diagnostic push
