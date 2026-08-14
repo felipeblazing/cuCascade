@@ -127,6 +127,26 @@ void gpu_table_representation::rebind_stream(::cuda::stream_ref stream)
   // so failing them would reject calls that cannot corrupt anything.
   validate_stream_device(stream, get_device_id());
 
+  // STREAM-LINEAGE (reader ordering): _bound_stream is the stream this table's
+  // buffers are currently bound to — the stream whose enqueued work (producer
+  // writes AND consumer kernels enqueued under the engine's stream-linear read
+  // discipline) may still be in flight against this memory. Rebinding moves the
+  // eventual stream-ordered FREE onto `stream`; without a happens-before edge
+  // the free can execute on an otherwise-idle `stream` while the old stream's
+  // kernels still read the buffers, and the async pool rebinds or unmaps the VA
+  // under a still-running reader (observed as MMU faults / garbage geometry in
+  // consumers of spill-eligible batches). Record an event on the old stream and
+  // make the new stream wait it before adopting the deallocation binding.
+  // Destroying the event immediately is safe: CUDA defers the release until the
+  // pending wait has completed.
+  if (_bound_stream.get() != nullptr && _bound_stream.get() != stream.get()) {
+    cudaEvent_t order_event{nullptr};
+    CUCASCADE_CUDA_TRY(cudaEventCreateWithFlags(&order_event, cudaEventDisableTiming));
+    cucascade::cuda::cuda_event_view{order_event}.record(_bound_stream);
+    CUCASCADE_CUDA_TRY(cudaStreamWaitEvent(stream.get(), order_event, 0));
+    CUCASCADE_ASSERT_CUDA_SUCCESS(cudaEventDestroy(order_event));
+  }
+
   // cudf::table move-assignment is deleted, so release the columns, rebind each, and rebuild
   // the table in place. No device memory is copied and no kernels are launched.
   auto columns = table->release();
@@ -134,6 +154,7 @@ void gpu_table_representation::rebind_stream(::cuda::stream_ref stream)
     col = cudf::rebind_stream(std::move(*col), stream);
   }
   table = std::make_unique<cudf::table>(std::move(columns));
+  _bound_stream = stream;
 }
 
 std::unique_ptr<idata_representation> gpu_table_representation::clone(::cuda::stream_ref stream)
@@ -156,6 +177,11 @@ void gpu_table_representation::record_writer_event(::cuda::stream_ref writer_str
     CUCASCADE_CUDA_TRY(cudaEventCreateWithFlags(&_writer_event, cudaEventDisableTiming));
   }
   cucascade::cuda::cuda_event_view{_writer_event}.record(writer_stream);
+  // STREAM-LINEAGE: a freshly written table's buffers are allocated on (and
+  // dealloc-bound to) the writer stream — seed the rebind lineage with it so
+  // the first rebind_stream() call can order the new stream after any work
+  // still in flight here.
+  _bound_stream = writer_stream;
 }
 
 cudaEvent_t gpu_table_representation::get_writer_event() const { return _writer_event; }
