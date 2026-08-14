@@ -157,9 +157,20 @@ class gpu_table_representation : public idata_representation {
    * memory owned by an external (type-erased) owner, which is responsible for its own
    * deallocation stream.
    *
-   * @note This does NOT insert cross-stream ordering. The caller must ensure a happens-before
-   * relationship from any stream with in-flight work touching this table's memory to @p stream
-   * before the rebound memory is reused or freed. See cudf::rebind_stream.
+   * STREAM-LINEAGE (reader ordering): before rebinding, this method records an event on the
+   * stream the buffers are CURRENTLY bound to (the construction writer stream, or the stream
+   * of the previous rebind) and makes @p stream wait it. Under the engine's stream-linear
+   * discipline that bound stream is also the stream whose enqueued kernels may still READ this
+   * memory (a consumer enqueues its reads and returns; its read lock drops with device work in
+   * flight). The wait guarantees that everything later enqueued on @p stream — a downgrade's
+   * conversion and, critically, the stream-ordered FREE of these buffers — happens after all
+   * previously-enqueued work on the old stream. Without it, rebinding onto an otherwise-idle
+   * stream converts a straggler reader into an immediate VA-reuse use-after-free.
+   *
+   * @note Streams NOT in the rebind/writer lineage that read this memory remain the caller's
+   * responsibility (hold the read lock across device completion, or wait the writer event and
+   * rebind first — see pipeline::lock_or_prepare_batch's opportunistic rebind, which enrolls
+   * each consumer stream into this lineage).
    *
    * @param stream Stream used for future asynchronous deallocation of the table's buffers.
    */
@@ -211,6 +222,16 @@ class gpu_table_representation : public idata_representation {
   /// writer-stream work that produced this representation. Null until the first
   /// call to record_writer_event().
   cudaEvent_t _writer_event{nullptr};
+
+  /// STREAM-LINEAGE: the stream the owned table's device buffers are currently
+  /// bound to for deallocation — the construction writer stream initially, then
+  /// whatever rebind_stream() last set. Under the engine's stream-linear read
+  /// discipline this is also the stream whose enqueued kernels may still touch
+  /// the buffers, so rebind_stream() orders the new stream after it before
+  /// moving the deallocation binding. Null (default) for legacy event-less
+  /// representations, where rebind_stream() inserts no ordering (unchanged
+  /// legacy behavior).
+  rmm::cuda_stream_view _bound_stream{};
 };
 
 template <typename Owner>

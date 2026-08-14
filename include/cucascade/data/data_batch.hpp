@@ -491,7 +491,11 @@ class mutable_data_batch {
    * cross-stream premature-reuse hazard. Requires the exclusive (mutable) lock held by this
    * accessor.
    *
-   * @note Does NOT insert cross-stream ordering -- see idata_representation::rebind_stream.
+   * @note STREAM-LINEAGE: gpu_table_representation::rebind_stream orders @p stream after the
+   * buffers' previously-bound stream (an event record + wait) before adopting the deallocation
+   * binding, so work later enqueued on @p stream — including the stream-ordered free — happens
+   * after every kernel already enqueued on the old stream. Other representations insert no
+   * ordering — see idata_representation::rebind_stream.
    *
    * @param stream Stream used for future asynchronous deallocation of the data's buffers.
    */
