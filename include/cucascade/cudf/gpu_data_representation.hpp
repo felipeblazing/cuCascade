@@ -245,7 +245,7 @@ class gpu_table_representation : public idata_representation {
   /// moving the deallocation binding. Null (default) for legacy event-less
   /// representations, where rebind_stream() inserts no ordering (unchanged
   /// legacy behavior).
-  ::cuda::stream_ref _bound_stream{};
+  ::cuda::stream_ref _bound_stream{cudaStream_t{nullptr}};
 };
 
 template <typename Owner>
